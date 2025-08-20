@@ -167,6 +167,41 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         }
     }
 
+    pub async fn with_locked_recursive_async(
+        &self,
+        key: SearchKey<T>,
+        callback: impl AsyncFnOnce(Vec<MutexGuard<Cell<Instant>>>),
+    ) {
+        loop {
+            let global_read = self.rw_lock.read().unwrap();
+            if global_read.get(&key).is_none() {
+                drop(global_read);
+                self.insert_lock(key.clone());
+                continue;
+            }
+            let mut locked = Vec::new();
+            for k in key.prefix_keys_inclusive() {
+                if let Some(m) = global_read.get(&k) {
+                    let mut m_guard = m.lock().unwrap();
+                    m_guard.deref_mut().replace(Instant::now());
+                    locked.push(m_guard); // keep locked
+                }
+            }
+
+            let mut key_end = key.clone();
+            key_end.append_max();
+
+            let range_locks = global_read.range((Excluded(key), Excluded(key_end)));
+            for (key, lock) in range_locks {
+                let mut m_guard = lock.lock().unwrap();
+                m_guard.deref_mut().replace(Instant::now());
+                locked.push(m_guard);
+            }
+            callback(locked).await;
+            return;
+        }
+    }
+
     pub fn with_locked_recursive_and_nonrecursive(
         &self,
         key: SearchKey<T>,
@@ -238,6 +273,78 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         }
         
         callback(locks);
+    }
+    pub async fn with_locked_recursive_and_nonrecursive_async(
+        &self,
+        key: SearchKey<T>,
+        recursive_key: SearchKey<T>,
+        callback: impl AsyncFnOnce(Vec<MutexGuard<Cell<Instant>>>),
+    ) {
+        let global_read = self.rw_lock.read().unwrap();
+        if global_read.get(&key).is_none() {
+            drop(global_read);
+            self.insert_lock(key.clone());
+            return Box::pin(self.with_locked_recursive_and_nonrecursive_async(key, recursive_key, callback)).await;
+        }
+        if global_read.get(&recursive_key).is_none() {
+            drop(global_read);
+            self.insert_lock(recursive_key.clone());
+            return Box::pin(self.with_locked_recursive_and_nonrecursive_async(key, recursive_key, callback)).await;
+        }
+        let mut common_key_until_idx = key.common_prefix_with(&recursive_key);
+
+        let mut locks: Vec<MutexGuard<Cell<Instant>>> = Vec::new();
+        let keys = key.prefix_keys_inclusive();
+        for i in 0..common_key_until_idx {
+            if let Some(cur_key) = keys.get(i) {
+                if let Some(m_lock) = global_read.get(cur_key) {
+                    if m_lock.try_lock().is_err() {
+                        let mut m_guard = m_lock.lock().unwrap();
+                        m_guard.replace(Instant::now());
+                        locks.push(m_guard);
+                    }
+                }
+            }
+        }
+        let mut exclude_keys = BTreeSet::new();
+        for i in common_key_until_idx..keys.len() {
+            if let Some(cur_key) = keys.get(i) {
+                if let Some(m_lock) = global_read.get(cur_key) {
+                    if m_lock.try_lock().is_err() {
+                        let mut m_guard = m_lock.lock().unwrap();
+                        m_guard.replace(Instant::now());
+                        locks.push(m_guard);
+                        exclude_keys.insert(cur_key);
+                    }
+                }
+            }
+        }
+
+        let keys = recursive_key.prefix_keys_inclusive();
+        for i in common_key_until_idx..keys.len() {
+            if let Some(cur_key) = keys.get(i) {
+                if let Some(m_lock) = global_read.get(cur_key) {
+                    if m_lock.try_lock().is_err() {
+                        let mut m_guard = m_lock.lock().unwrap();
+                        m_guard.replace(Instant::now());
+                        locks.push(m_guard);
+                    }
+                }
+            }
+        }
+        let mut key_end = recursive_key.clone();
+        key_end.append_max();
+
+        let range_locks = global_read.range((Excluded(recursive_key), Excluded(key_end)));
+        for (key, lock) in range_locks {
+            if lock.try_lock().is_err() && !exclude_keys.contains(key){
+                let mut m_guard = lock.lock().unwrap();
+                m_guard.replace(Instant::now());
+                locks.push(m_guard);
+            }
+        }
+
+        callback(locks).await;
     }
 
     fn start_delete_expired_keys(&self, expire_duration: Duration, check_frequency: Duration) {
