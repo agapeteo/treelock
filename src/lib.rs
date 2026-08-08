@@ -2,7 +2,7 @@ use crate::key::{HasMax, SearchKey};
 use std::borrow::BorrowMut;
 use std::cell::Cell;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::collections::Bound::{Excluded, Included};
 use std::fmt::Debug;
 use std::ops::DerefMut;
@@ -93,7 +93,20 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         keys
     }
 
+    /// Is any part of `key`'s path currently held?
+    ///
+    /// Two mechanisms answer this now and both must be consulted. The sync single-key forms still
+    /// take the per-node mutexes, so a held node shows up in `try_lock`. The two-key form and the
+    /// async forms hold a **claim** instead — they cannot keep a `std` guard across their callback —
+    /// and a claim is just as much "someone is in here". Checking only the mutexes reported a range
+    /// as free while a move was running through it.
     pub fn locked(&self, key: SearchKey<T>) -> bool {
+        {
+            let claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+            if claims.iter().any(|held| Self::ranges_overlap(held, &key)) {
+                return true;
+            }
+        }
         let read_guard = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
         for k in key.prefix_keys_inclusive() {
             if let Some(m) = read_guard.get(&k) {
@@ -209,6 +222,19 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         }
     }
 
+    /// Insert a lock node only when it is missing.
+    ///
+    /// `insert_lock` takes the tree's **write** lock, so calling it unconditionally blocks behind
+    /// every concurrent reader — including any holder sitting in its callback. The original code
+    /// checked first and only inserted on a miss; rewriting these functions without that check made
+    /// an uncontended acquisition wait for unrelated work, which `tests::with_locked_recursive_and_nonrecursive`
+    /// caught.
+    fn ensure_lock(&self, key: &SearchKey<T>) {
+        if !self.key_exists(key) {
+            self.insert_lock(key.clone());
+        }
+    }
+
     fn release_claim(&self, key: &SearchKey<T>) {
         {
             let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,16 +251,27 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     /// The expiry sweeper uses these to decide what is abandoned; an async holder that touched
     /// nothing would look idle and have its locks collected underneath it.
     fn touch_recursive(&self, key: &SearchKey<T>) {
+        // `try_lock`, never `lock`. This only refreshes a staleness timestamp, and the sync
+        // single-key forms hold a node's guard for the whole of their callback -- including `/`,
+        // which is on every path. Blocking here made a claim-based holder wait for unrelated work
+        // that merely shared an ancestor, which is the serialisation this design exists to avoid.
+        //
+        // Skipping a contended node loses nothing: whoever holds it is active by definition, so the
+        // timestamp it would have been given is already being maintained by them.
         let global_read = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
         for k in key.prefix_keys_inclusive() {
             if let Some(m) = global_read.get(&k) {
-                m.lock().unwrap_or_else(|e| e.into_inner()).deref_mut().replace(Instant::now());
+                if let Ok(mut guard) = m.try_lock() {
+                    guard.deref_mut().replace(Instant::now());
+                }
             }
         }
         let mut key_end = key.clone();
         key_end.append_max();
         for (_, lock) in global_read.range((Excluded(key.clone()), Excluded(key_end))) {
-            lock.lock().unwrap_or_else(|e| e.into_inner()).deref_mut().replace(Instant::now());
+            if let Ok(mut guard) = lock.try_lock() {
+                guard.deref_mut().replace(Instant::now());
+            }
         }
     }
 
@@ -288,84 +325,56 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     /// The callback now takes nothing. It previously received the guards and every caller ignored
     /// them — they were an exclusion token, and the claim is that token now.
     pub async fn with_locked_recursive_async(&self, key: SearchKey<T>, callback: impl AsyncFnOnce()) {
-        self.insert_lock(key.clone());
+        self.ensure_lock(&key);
         let _claim = self.claim_async(&key).await;
         self.touch_recursive(&key);
         callback().await;
     }
 
+    /// Hold two ranges — one recursive, one not — for the duration of a callback.
+    ///
+    /// This is what a *move* needs: a source range and a destination range held together.
+    ///
+    /// **It excluded nothing.** Nodes were acquired as
+    /// `if m_lock.try_lock().is_err() { .. keep the guard .. }` — and `try_lock()` returns `Ok`
+    /// when the node is *free*, into a temporary that drops at the end of the condition. So a free
+    /// node was never locked and only an already-contended one was waited for: two callers who each
+    /// found the range free both proceeded, which is the ordinary case rather than a race (V028).
+    ///
+    /// **And it held the whole-tree read guard across the callback**, so `insert_lock` — which needs
+    /// the write side — blocked for every unrelated path while a move was in flight. Same shape as
+    /// the recursive form's V029, in the one function that had not been converted.
+    ///
+    /// Both are answered the same way as the async twin: claim the two ranges, in key order so two
+    /// callers asking for the same pair in opposite orders cannot deadlock, and hold no `std` guard
+    /// into the callback.
     pub fn with_locked_recursive_and_nonrecursive(
         &self,
         key: SearchKey<T>,
         recursive_key: SearchKey<T>,
-        callback: impl FnOnce(Vec<MutexGuard<Cell<Instant>>>),
+        callback: impl FnOnce(),
     ) {
-        let global_read = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
-        if global_read.get(&key).is_none() {
-            drop(global_read);
-            self.insert_lock(key.clone());
-            return self.with_locked_recursive_and_nonrecursive(key, recursive_key, callback);
-        }
-        if global_read.get(&recursive_key).is_none() {
-            drop(global_read);
-            self.insert_lock(recursive_key.clone());
-            return self.with_locked_recursive_and_nonrecursive(key, recursive_key, callback);
-        }
-        let mut common_key_until_idx = key.common_prefix_with(&recursive_key);
+        self.ensure_lock(&key);
+        self.ensure_lock(&recursive_key);
 
-        let mut locks: Vec<MutexGuard<Cell<Instant>>> = Vec::new();
-        let keys = key.prefix_keys_inclusive();
-        for i in 0..common_key_until_idx {
-            if let Some(cur_key) = keys.get(i) {
-                if let Some(m_lock) = global_read.get(cur_key) {
-                    if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        m_guard.replace(Instant::now());
-                        locks.push(m_guard);
-                    }
-                }
-            }
-        }
-        let mut exclude_keys = BTreeSet::new();
-        for i in common_key_until_idx..keys.len() {
-            if let Some(cur_key) = keys.get(i) {
-                if let Some(m_lock) = global_read.get(cur_key) {
-                    if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        m_guard.replace(Instant::now());
-                        locks.push(m_guard);
-                        exclude_keys.insert(cur_key);
-                    }
-                }
-            }
-        }
-        
-        let keys = recursive_key.prefix_keys_inclusive();
-        for i in common_key_until_idx..keys.len() {
-            if let Some(cur_key) = keys.get(i) {
-                if let Some(m_lock) = global_read.get(cur_key) {
-                    if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        m_guard.replace(Instant::now());
-                        locks.push(m_guard);
-                    }
-                }
-            }
-        }
-        let mut key_end = recursive_key.clone();
-        key_end.append_max();
+        let (first, second) = if key <= recursive_key {
+            (key.clone(), recursive_key.clone())
+        } else {
+            (recursive_key.clone(), key.clone())
+        };
+        let _first = self.claim_blocking(&first);
+        let _second = if Self::ranges_overlap(&first, &second) {
+            // Already covered by the first claim; taking it again would wait on ourselves forever.
+            None
+        } else {
+            Some(self.claim_blocking(&second))
+        };
 
-        let range_locks = global_read.range((Excluded(recursive_key), Excluded(key_end)));
-        for (key, lock) in range_locks {
-            if lock.try_lock().is_err() && !exclude_keys.contains(key){
-                let mut m_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                m_guard.replace(Instant::now());
-                locks.push(m_guard);
-            }
-        }
-        
-        callback(locks);
+        self.touch_recursive(&recursive_key);
+        self.touch_recursive(&key);
+        callback();
     }
+
     /// Hold two ranges — one recursive, one not — for the duration of an async callback.
     ///
     /// Same treatment as [`Self::with_locked_recursive_async`] and for the same reason: no `std`
@@ -380,8 +389,8 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         recursive_key: SearchKey<T>,
         callback: impl AsyncFnOnce(),
     ) {
-        self.insert_lock(key.clone());
-        self.insert_lock(recursive_key.clone());
+        self.ensure_lock(&key);
+        self.ensure_lock(&recursive_key);
 
         // Ordered, not as given: claiming `a` then `b` in one caller and `b` then `a` in another is
         // the textbook two-lock deadlock, and nothing above enforces an order.
@@ -983,7 +992,7 @@ mod tests {
                 range_t4.with_locked_recursive_and_nonrecursive(
                     user2_sk.clone(),
                     user_1_photos_2021_sk,
-                    |_locks| {
+                    || {
                         named_thread_locals_clone_4.start();
                         thread::sleep(Duration::from_millis(sleep_millis));
                         named_thread_locals_clone_4.finish();
@@ -996,9 +1005,31 @@ mod tests {
             .name(thread_name_final.into())
             .spawn(move || {
                 barrier.wait();
-                std::thread::sleep(Duration::from_millis(10));
+                // Wait for the pair holder to actually be inside, rather than assuming it is after
+                // a fixed 10ms.
+                //
+                // It used to enter immediately, because the two-key form excluded nothing: it kept
+                // a node's guard only when `try_lock` *failed*, so a free range was never locked
+                // (V028). With real exclusion it waits for the overlapping recursive holder on
+                // `/home/user1/photos/2021/NY` to finish first -- which is the point of the fix, and
+                // means the old fixed sleep was timing the defect.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !range.locked(user_1_photos_2021_tx_sk.clone()) {
+                    assert!(std::time::Instant::now() < deadline,
+                        "the pair holder never took its range");
+                    thread::sleep(Duration::from_millis(2));
+                }
                 assert!(range.locked(user_1_photos_2021_tx_sk.clone()));
-                thread::sleep(Duration::from_millis(sleep_millis + 20));
+
+                // ...and wait for the release, for the same reason. Serialising overlapping ranges
+                // moves *when* the pair holder runs, so any fixed sleep here is measuring the old
+                // concurrency rather than the property being asserted.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while range.locked(user_1_photos_2021_tx_sk.clone()) {
+                    assert!(std::time::Instant::now() < deadline,
+                        "the pair holder never released its range");
+                    thread::sleep(Duration::from_millis(2));
+                }
                 named_thread_locals_clone_5.start();
                 assert!(!range.locked(user_1_photos_2021_tx_sk.clone()));
                 named_thread_locals_clone_5.finish();
@@ -1087,6 +1118,159 @@ mod tests {
         assert!(
             !tree.key_exists(&key_last),
             "key_last should be removed after max timeout"
+        );
+    }
+}
+
+/// V028 — `with_locked_recursive_and_nonrecursive` admits two callers into overlapping ranges.
+///
+/// The two-key form is what a *move* needs: a source range and a destination range held together.
+/// Its node acquisition is inverted:
+///
+/// ```ignore
+/// if m_lock.try_lock().is_err() {          // Ok(..) means the node was FREE
+///     let m_guard = m_lock.lock()...;      // ...so only an already-contended node is kept
+///     locks.push(m_guard);
+/// }
+/// ```
+///
+/// `try_lock()` returns `Ok` when nothing holds the node, and that guard is a temporary — dropped
+/// at the end of the condition. So a **free** node is never locked, and only a node someone else is
+/// already holding gets waited for. Two callers who each find the range free therefore both
+/// proceed, which is the ordinary case rather than a race: there is no exclusion at all until
+/// somebody is already inside.
+///
+/// Asserted as *"the second caller did not get in while the first held it"*. Every wait is bounded,
+/// so a lock that excludes too much fails the test instead of hanging it.
+#[cfg(test)]
+mod two_key_exclusion_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::sync_channel;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn key(parts: &[&str]) -> SearchKey<String> {
+        SearchKey::from_vec(parts.iter().map(|p| p.to_string()).collect())
+    }
+
+    /// Hold `(key, recursive_key)` on another thread until released. Returns once it is inside.
+    fn hold(
+        lock: Arc<RangeLock<String>>,
+        k: SearchKey<String>,
+        rk: SearchKey<String>,
+    ) -> (std::sync::mpsc::SyncSender<()>, std::thread::JoinHandle<()>) {
+        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let handle = std::thread::spawn(move || {
+            lock.with_locked_recursive_and_nonrecursive(k, rk, || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+        });
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "setup: the first caller never entered, so nothing below proves anything"
+        );
+        (release_tx, handle)
+    }
+
+    /// Did a second caller with `(k, rk)` get in while the first was still holding?
+    fn second_caller_got_in(
+        lock: Arc<RangeLock<String>>,
+        k: SearchKey<String>,
+        rk: SearchKey<String>,
+    ) -> (bool, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let got_in = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let (lock, got_in) = (lock, got_in.clone());
+            std::thread::spawn(move || {
+                lock.with_locked_recursive_and_nonrecursive(k, rk, || {
+                    got_in.store(true, Ordering::SeqCst);
+                });
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        (got_in.load(Ordering::SeqCst), got_in, handle)
+    }
+
+    /// **The defect.** Two callers over the same pair must not run together.
+    #[test]
+    fn the_same_pair_is_not_admitted_twice() {
+        let lock = Arc::new(RangeLock::new());
+        let (k, rk) = (key(&["/", "src"]), key(&["/", "dst"]));
+
+        let (release, first) = hold(lock.clone(), k.clone(), rk.clone());
+        let (early, got_in, second) = second_caller_got_in(lock, k, rk);
+
+        let _ = release.send(());
+        let _ = first.join();
+        let _ = second.join();
+
+        assert!(
+            !early,
+            "a second caller entered the same (key, recursive_key) pair while the first still held \
+             it. Nodes are only locked when `try_lock` *fails*, so a range nobody holds is not \
+             locked at all -- there is no exclusion until somebody is already inside (V028)"
+        );
+        assert!(
+            got_in.load(Ordering::SeqCst),
+            "the second caller never ran even after the first released -- the lock is stuck"
+        );
+    }
+
+    /// The task's case: the second caller's recursive key sits **under** the first's.
+    ///
+    /// A recursive hold covers the key and everything beneath it, so `/dst` and `/dst/inner`
+    /// overlap and the two callers must not run together.
+    #[test]
+    fn a_recursive_key_under_another_is_not_admitted() {
+        let lock = Arc::new(RangeLock::new());
+
+        let (release, first) = hold(lock.clone(), key(&["/", "src"]), key(&["/", "dst"]));
+        let (early, got_in, second) = second_caller_got_in(
+            lock,
+            key(&["/", "other"]),
+            key(&["/", "dst", "inner"]),
+        );
+
+        let _ = release.send(());
+        let _ = first.join();
+        let _ = second.join();
+
+        assert!(
+            !early,
+            "a caller holding `/dst/inner` recursively entered while another held `/dst` \
+             recursively -- the second range is inside the first"
+        );
+        assert!(got_in.load(Ordering::SeqCst), "the second caller never ran after the release");
+    }
+
+    /// The over-reach control: genuinely disjoint ranges must still run concurrently.
+    ///
+    /// Excluding everything would satisfy both tests above and turn a lock into a global mutex --
+    /// correct, and useless. This is what says the fix bounded the exclusion to the ranges asked
+    /// for.
+    #[test]
+    fn disjoint_ranges_still_run_concurrently() {
+        let lock = Arc::new(RangeLock::new());
+
+        let (release, first) = hold(lock.clone(), key(&["/", "src"]), key(&["/", "dst"]));
+        let (early, _got_in, second) = second_caller_got_in(
+            lock,
+            key(&["/", "elsewhere"]),
+            key(&["/", "unrelated"]),
+        );
+
+        let _ = release.send(());
+        let _ = first.join();
+        let _ = second.join();
+
+        assert!(
+            early,
+            "a caller over `/elsewhere` + `/unrelated` was blocked by one holding `/src` + `/dst`. \
+             Nothing about those ranges overlaps, and a lock that serialises unrelated work is a \
+             different defect from the one being fixed"
         );
     }
 }
