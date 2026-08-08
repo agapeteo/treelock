@@ -94,7 +94,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     }
 
     pub fn locked(&self, key: SearchKey<T>) -> bool {
-        let read_guard = self.rw_lock.read().unwrap();
+        let read_guard = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
         for k in key.prefix_keys_inclusive() {
             if let Some(m) = read_guard.get(&k) {
                 if m.try_lock().is_err() {
@@ -106,24 +106,24 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     }
 
     pub fn key_exists(&self, key: &SearchKey<T>) -> bool {
-        self.rw_lock.read().unwrap().get(key).is_some()
+        self.rw_lock.read().unwrap_or_else(|e| e.into_inner()).get(key).is_some()
     }
 
     pub fn insert_lock(&self, key: SearchKey<T>) {
         let key = key.clone(); // todo: refactor
-        let mut write_guard = self.rw_lock.write().unwrap();
+        let mut write_guard = self.rw_lock.write().unwrap_or_else(|e| e.into_inner());
         if let Entry::Vacant(vacant) = write_guard.entry(key) {
             vacant.insert(Mutex::new(Cell::new(Instant::now())));
         }
     }
 
     pub fn delete_lock(&self, key: &SearchKey<T>) -> Option<(SearchKey<T>, Mutex<Cell<Instant>>)> {
-        let mut range_lock = self.rw_lock.write().unwrap();
+        let mut range_lock = self.rw_lock.write().unwrap_or_else(|e| e.into_inner());
         range_lock.remove_entry(key)
     }
 
     pub fn delete_lock_recursive(&self, key: &SearchKey<T>) {
-        let mut range_lock = self.rw_lock.write().unwrap();
+        let mut range_lock = self.rw_lock.write().unwrap_or_else(|e| e.into_inner());
 
         let mut key_end = key.clone();
         key_end.append_max();
@@ -144,7 +144,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         callback: impl FnOnce(Vec<MutexGuard<Cell<Instant>>>),
     ) {
         loop {
-            let global_read = self.rw_lock.read().unwrap();
+            let global_read = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
             if global_read.get(&key).is_none() {
                 drop(global_read);
                 self.insert_lock(key.clone());
@@ -156,7 +156,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
             for k in key.prefix_keys_inclusive() {
                 if let Some(m) = global_read.get(&k) {
                     if m.try_lock().is_err() || k == key {
-                        let mut m_guard = m.lock().unwrap();
+                        let mut m_guard = m.lock().unwrap_or_else(|e| e.into_inner());
                         m_guard.deref_mut().replace(Instant::now());
                         locked.push(m_guard); // keep locked
                     }
@@ -179,9 +179,9 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
 
     /// Claim `key`'s range, blocking this thread until no held claim overlaps it.
     fn claim_blocking(&self, key: &SearchKey<T>) -> ClaimGuard<'_, T> {
-        let mut claims = self.claims.lock().unwrap();
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         while claims.iter().any(|held| Self::ranges_overlap(held, key)) {
-            claims = self.claim_released.wait(claims).unwrap();
+            claims = self.claim_released.wait(claims).unwrap_or_else(|e| e.into_inner());
         }
         claims.push(key.clone());
         ClaimGuard { lock: self, key: key.clone() }
@@ -199,7 +199,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
             notified.as_mut().enable();
 
             {
-                let mut claims = self.claims.lock().unwrap();
+                let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
                 if !claims.iter().any(|held| Self::ranges_overlap(held, key)) {
                     claims.push(key.clone());
                     return ClaimGuard { lock: self, key: key.clone() };
@@ -211,7 +211,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
 
     fn release_claim(&self, key: &SearchKey<T>) {
         {
-            let mut claims = self.claims.lock().unwrap();
+            let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(at) = claims.iter().position(|held| held == key) {
                 claims.remove(at);
             }
@@ -225,16 +225,16 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     /// The expiry sweeper uses these to decide what is abandoned; an async holder that touched
     /// nothing would look idle and have its locks collected underneath it.
     fn touch_recursive(&self, key: &SearchKey<T>) {
-        let global_read = self.rw_lock.read().unwrap();
+        let global_read = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
         for k in key.prefix_keys_inclusive() {
             if let Some(m) = global_read.get(&k) {
-                m.lock().unwrap().deref_mut().replace(Instant::now());
+                m.lock().unwrap_or_else(|e| e.into_inner()).deref_mut().replace(Instant::now());
             }
         }
         let mut key_end = key.clone();
         key_end.append_max();
         for (_, lock) in global_read.range((Excluded(key.clone()), Excluded(key_end))) {
-            lock.lock().unwrap().deref_mut().replace(Instant::now());
+            lock.lock().unwrap_or_else(|e| e.into_inner()).deref_mut().replace(Instant::now());
         }
     }
 
@@ -248,7 +248,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         // concurrently.
         let _claim = self.claim_blocking(&key);
         loop {
-            let global_read = self.rw_lock.read().unwrap();
+            let global_read = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
             if global_read.get(&key).is_none() {
                 drop(global_read);
                 self.insert_lock(key.clone());
@@ -257,7 +257,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
             let mut locked = Vec::new();
             for k in key.prefix_keys_inclusive() {
                 if let Some(m) = global_read.get(&k) {
-                    let mut m_guard = m.lock().unwrap();
+                    let mut m_guard = m.lock().unwrap_or_else(|e| e.into_inner());
                     m_guard.deref_mut().replace(Instant::now());
                     locked.push(m_guard); // keep locked
                 }
@@ -268,7 +268,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
 
             let range_locks = global_read.range((Excluded(key), Excluded(key_end)));
             for (key, lock) in range_locks {
-                let mut m_guard = lock.lock().unwrap();
+                let mut m_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 m_guard.deref_mut().replace(Instant::now());
                 locked.push(m_guard);
             }
@@ -300,7 +300,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         recursive_key: SearchKey<T>,
         callback: impl FnOnce(Vec<MutexGuard<Cell<Instant>>>),
     ) {
-        let global_read = self.rw_lock.read().unwrap();
+        let global_read = self.rw_lock.read().unwrap_or_else(|e| e.into_inner());
         if global_read.get(&key).is_none() {
             drop(global_read);
             self.insert_lock(key.clone());
@@ -319,7 +319,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
             if let Some(cur_key) = keys.get(i) {
                 if let Some(m_lock) = global_read.get(cur_key) {
                     if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap();
+                        let mut m_guard = m_lock.lock().unwrap_or_else(|e| e.into_inner());
                         m_guard.replace(Instant::now());
                         locks.push(m_guard);
                     }
@@ -331,7 +331,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
             if let Some(cur_key) = keys.get(i) {
                 if let Some(m_lock) = global_read.get(cur_key) {
                     if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap();
+                        let mut m_guard = m_lock.lock().unwrap_or_else(|e| e.into_inner());
                         m_guard.replace(Instant::now());
                         locks.push(m_guard);
                         exclude_keys.insert(cur_key);
@@ -345,7 +345,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
             if let Some(cur_key) = keys.get(i) {
                 if let Some(m_lock) = global_read.get(cur_key) {
                     if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap();
+                        let mut m_guard = m_lock.lock().unwrap_or_else(|e| e.into_inner());
                         m_guard.replace(Instant::now());
                         locks.push(m_guard);
                     }
@@ -358,7 +358,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         let range_locks = global_read.range((Excluded(recursive_key), Excluded(key_end)));
         for (key, lock) in range_locks {
             if lock.try_lock().is_err() && !exclude_keys.contains(key){
-                let mut m_guard = lock.lock().unwrap();
+                let mut m_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 m_guard.replace(Instant::now());
                 locks.push(m_guard);
             }
@@ -405,7 +405,7 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     fn start_delete_expired_keys(&self, expire_duration: Duration, check_frequency: Duration) {
         loop {
             std::thread::sleep(check_frequency);
-            let mut write_lock = self.rw_lock.write().unwrap();
+            let mut write_lock = self.rw_lock.write().unwrap_or_else(|e| e.into_inner());
 
             let mut keys = vec![];
 
