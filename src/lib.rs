@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::collections::Bound::{Excluded, Included};
 use std::fmt::Debug;
 use std::ops::DerefMut;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 mod id_thread_locals;
@@ -16,6 +16,38 @@ pub mod thread_events;
 
 pub struct RangeLock<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T>> {
     rw_lock: RwLock<BTreeMap<SearchKey<T>, Mutex<Cell<Instant>>>>,
+
+    /// Ranges currently held by a **recursive** holder, sync or async.
+    ///
+    /// The per-key mutexes cannot serve an async holder: holding a `std` guard across an `await`
+    /// blocks the waiter's *thread* rather than its task, and the whole-tree read guard taken to
+    /// reach them blocks `insert_lock` for every unrelated path in the tree (penpack V029). But an
+    /// async holder still has to exclude a *sync* one, and they share these trees, so the two paths
+    /// need one mechanism rather than a separate registry each.
+    ///
+    /// This is that mechanism. Both paths claim their range here; the mutex is held only for the
+    /// check-and-insert, never across a callback.
+    claims: Mutex<Vec<SearchKey<T>>>,
+
+    /// Signalled on release. Two, because the waiters differ: a sync caller blocks its thread on
+    /// the condvar, an async one yields on the notify.
+    claim_released: Condvar,
+    claim_released_async: tokio::sync::Notify,
+}
+
+/// Releases a claim when it goes out of scope, including on unwind.
+///
+/// A claim leaked by a panicking callback would wedge that range for the life of the process, which
+/// is a worse failure than the one this design removes.
+struct ClaimGuard<'a, T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> {
+    lock: &'a RangeLock<T>,
+    key: SearchKey<T>,
+}
+
+impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> Drop for ClaimGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.release_claim(&self.key);
+    }
 }
 
 /**
@@ -37,6 +69,9 @@ unsafe impl<T> Sync for RangeLock<T> where
 impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock<T> {
     pub fn new() -> Self {
         Self {
+            claims: Mutex::new(Vec::new()),
+            claim_released: Condvar::new(),
+            claim_released_async: tokio::sync::Notify::new(),
             rw_lock: RwLock::new(BTreeMap::new()),
         }
     }
@@ -132,11 +167,86 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         }
     }
 
+    /// Do these two recursive ranges overlap?
+    ///
+    /// A recursive hold covers the key and everything beneath it, so two claims conflict when
+    /// either is a prefix of the other — `/a` conflicts with `/a/b`, and `/a` with itself, but not
+    /// with `/b`. Expressed through `prefix_keys_inclusive` so it uses only `SearchKey`'s own
+    /// notion of descent rather than re-deriving one here.
+    fn ranges_overlap(a: &SearchKey<T>, b: &SearchKey<T>) -> bool {
+        a.prefix_keys_inclusive().contains(b) || b.prefix_keys_inclusive().contains(a)
+    }
+
+    /// Claim `key`'s range, blocking this thread until no held claim overlaps it.
+    fn claim_blocking(&self, key: &SearchKey<T>) -> ClaimGuard<'_, T> {
+        let mut claims = self.claims.lock().unwrap();
+        while claims.iter().any(|held| Self::ranges_overlap(held, key)) {
+            claims = self.claim_released.wait(claims).unwrap();
+        }
+        claims.push(key.clone());
+        ClaimGuard { lock: self, key: key.clone() }
+    }
+
+    /// Claim `key`'s range, yielding until no held claim overlaps it.
+    ///
+    /// The notify is armed *before* the claims are inspected. Arming afterwards loses a release
+    /// that lands in between, and the waiter then sleeps until some unrelated release happens to
+    /// wake it — a stall that only appears under contention and is close to untestable.
+    async fn claim_async(&self, key: &SearchKey<T>) -> ClaimGuard<'_, T> {
+        loop {
+            let notified = self.claim_released_async.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut claims = self.claims.lock().unwrap();
+                if !claims.iter().any(|held| Self::ranges_overlap(held, key)) {
+                    claims.push(key.clone());
+                    return ClaimGuard { lock: self, key: key.clone() };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn release_claim(&self, key: &SearchKey<T>) {
+        {
+            let mut claims = self.claims.lock().unwrap();
+            if let Some(at) = claims.iter().position(|held| held == key) {
+                claims.remove(at);
+            }
+        }
+        self.claim_released.notify_all();
+        self.claim_released_async.notify_waiters();
+    }
+
+    /// Refresh the staleness timestamps for a range, holding each guard only momentarily.
+    ///
+    /// The expiry sweeper uses these to decide what is abandoned; an async holder that touched
+    /// nothing would look idle and have its locks collected underneath it.
+    fn touch_recursive(&self, key: &SearchKey<T>) {
+        let global_read = self.rw_lock.read().unwrap();
+        for k in key.prefix_keys_inclusive() {
+            if let Some(m) = global_read.get(&k) {
+                m.lock().unwrap().deref_mut().replace(Instant::now());
+            }
+        }
+        let mut key_end = key.clone();
+        key_end.append_max();
+        for (_, lock) in global_read.range((Excluded(key.clone()), Excluded(key_end))) {
+            lock.lock().unwrap().deref_mut().replace(Instant::now());
+        }
+    }
+
     pub fn with_locked_recursive(
         &self,
         key: SearchKey<T>,
         callback: impl FnOnce(Vec<MutexGuard<Cell<Instant>>>),
     ) {
+        // Claimed as well as guarded. The guards alone excluded other *sync* holders; an async
+        // holder no longer takes them, so without this the two paths would run the same range
+        // concurrently.
+        let _claim = self.claim_blocking(&key);
         loop {
             let global_read = self.rw_lock.read().unwrap();
             if global_read.get(&key).is_none() {
@@ -167,39 +277,21 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         }
     }
 
-    pub async fn with_locked_recursive_async(
-        &self,
-        key: SearchKey<T>,
-        callback: impl AsyncFnOnce(Vec<MutexGuard<Cell<Instant>>>),
-    ) {
-        loop {
-            let global_read = self.rw_lock.read().unwrap();
-            if global_read.get(&key).is_none() {
-                drop(global_read);
-                self.insert_lock(key.clone());
-                continue;
-            }
-            let mut locked = Vec::new();
-            for k in key.prefix_keys_inclusive() {
-                if let Some(m) = global_read.get(&k) {
-                    let mut m_guard = m.lock().unwrap();
-                    m_guard.deref_mut().replace(Instant::now());
-                    locked.push(m_guard); // keep locked
-                }
-            }
-
-            let mut key_end = key.clone();
-            key_end.append_max();
-
-            let range_locks = global_read.range((Excluded(key), Excluded(key_end)));
-            for (key, lock) in range_locks {
-                let mut m_guard = lock.lock().unwrap();
-                m_guard.deref_mut().replace(Instant::now());
-                locked.push(m_guard);
-            }
-            callback(locked).await;
-            return;
-        }
+    /// Hold `key`'s range for the duration of an async callback.
+    ///
+    /// **No `std` guard is alive across the `await`** — that was penpack's V029. The old body held
+    /// three: the per-key `MutexGuard`s it handed to the callback, the whole-tree `RwLockReadGuard`
+    /// taken to reach them, and (in penpack) a DashMap shard guard above it. The read guard was the
+    /// costly one: `insert_lock` needs the write side, so one in-flight operation blocked the first
+    /// lock of *every unrelated path* in the tree, on a `std` lock that parks the thread.
+    ///
+    /// The callback now takes nothing. It previously received the guards and every caller ignored
+    /// them — they were an exclusion token, and the claim is that token now.
+    pub async fn with_locked_recursive_async(&self, key: SearchKey<T>, callback: impl AsyncFnOnce()) {
+        self.insert_lock(key.clone());
+        let _claim = self.claim_async(&key).await;
+        self.touch_recursive(&key);
+        callback().await;
     }
 
     pub fn with_locked_recursive_and_nonrecursive(
@@ -274,77 +366,40 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
         
         callback(locks);
     }
+    /// Hold two ranges — one recursive, one not — for the duration of an async callback.
+    ///
+    /// Same treatment as [`Self::with_locked_recursive_async`] and for the same reason: no `std`
+    /// guard survives into the callback. Two claims are taken, in a fixed order, so two callers
+    /// asking for the same pair in opposite orders cannot deadlock against each other.
+    ///
+    /// Unused by penpack today. Fixed anyway: it is the same defect in the same file, and a
+    /// defective twin left beside a fixed one is how the fix gets quietly undone later.
     pub async fn with_locked_recursive_and_nonrecursive_async(
         &self,
         key: SearchKey<T>,
         recursive_key: SearchKey<T>,
-        callback: impl AsyncFnOnce(Vec<MutexGuard<Cell<Instant>>>),
+        callback: impl AsyncFnOnce(),
     ) {
-        let global_read = self.rw_lock.read().unwrap();
-        if global_read.get(&key).is_none() {
-            drop(global_read);
-            self.insert_lock(key.clone());
-            return Box::pin(self.with_locked_recursive_and_nonrecursive_async(key, recursive_key, callback)).await;
-        }
-        if global_read.get(&recursive_key).is_none() {
-            drop(global_read);
-            self.insert_lock(recursive_key.clone());
-            return Box::pin(self.with_locked_recursive_and_nonrecursive_async(key, recursive_key, callback)).await;
-        }
-        let mut common_key_until_idx = key.common_prefix_with(&recursive_key);
+        self.insert_lock(key.clone());
+        self.insert_lock(recursive_key.clone());
 
-        let mut locks: Vec<MutexGuard<Cell<Instant>>> = Vec::new();
-        let keys = key.prefix_keys_inclusive();
-        for i in 0..common_key_until_idx {
-            if let Some(cur_key) = keys.get(i) {
-                if let Some(m_lock) = global_read.get(cur_key) {
-                    if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap();
-                        m_guard.replace(Instant::now());
-                        locks.push(m_guard);
-                    }
-                }
-            }
-        }
-        let mut exclude_keys = BTreeSet::new();
-        for i in common_key_until_idx..keys.len() {
-            if let Some(cur_key) = keys.get(i) {
-                if let Some(m_lock) = global_read.get(cur_key) {
-                    if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap();
-                        m_guard.replace(Instant::now());
-                        locks.push(m_guard);
-                        exclude_keys.insert(cur_key);
-                    }
-                }
-            }
-        }
+        // Ordered, not as given: claiming `a` then `b` in one caller and `b` then `a` in another is
+        // the textbook two-lock deadlock, and nothing above enforces an order.
+        let (first, second) = if key <= recursive_key {
+            (key.clone(), recursive_key.clone())
+        } else {
+            (recursive_key.clone(), key.clone())
+        };
+        let _first = self.claim_async(&first).await;
+        let _second = if Self::ranges_overlap(&first, &second) {
+            // Already covered by the first claim; taking it again would wait on ourselves forever.
+            None
+        } else {
+            Some(self.claim_async(&second).await)
+        };
 
-        let keys = recursive_key.prefix_keys_inclusive();
-        for i in common_key_until_idx..keys.len() {
-            if let Some(cur_key) = keys.get(i) {
-                if let Some(m_lock) = global_read.get(cur_key) {
-                    if m_lock.try_lock().is_err() {
-                        let mut m_guard = m_lock.lock().unwrap();
-                        m_guard.replace(Instant::now());
-                        locks.push(m_guard);
-                    }
-                }
-            }
-        }
-        let mut key_end = recursive_key.clone();
-        key_end.append_max();
-
-        let range_locks = global_read.range((Excluded(recursive_key), Excluded(key_end)));
-        for (key, lock) in range_locks {
-            if lock.try_lock().is_err() && !exclude_keys.contains(key){
-                let mut m_guard = lock.lock().unwrap();
-                m_guard.replace(Instant::now());
-                locks.push(m_guard);
-            }
-        }
-
-        callback(locks).await;
+        self.touch_recursive(&recursive_key);
+        callback().await;
     }
 
     fn start_delete_expired_keys(&self, expire_duration: Duration, check_frequency: Duration) {
