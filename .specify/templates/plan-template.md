@@ -50,6 +50,14 @@
 
 [Gates determined based on constitution file]
 
+- [ ] **(VI, settled first — CRITICAL if violated, never waivable)** No identifier, type, error,
+      cargo feature, branch name, or spec directory or title carries a consumer's name or a term in a
+      consumer's sense. No key format, separator or depth limit is taken from a consumer's layout.
+      No API has a contract describable only in a consumer's concepts, or parameters encoding a
+      consumer's call sequence. No locking scope, ordering or timing encodes a consumer's workflow.
+      Consumer names appear only as marked provenance, and tests use consumer-shaped keys only as
+      opaque paths. Motivating consumer: [name, or "none"]. Lands on `main` before any consumer
+      pins it.
 - [ ] Every production behavior is observable through a public interface.
 - [ ] The first tracer bullet names one test and its expected RED failure.
 - [ ] Work is organized as repeated RED → GREEN → REFACTOR cycles, not horizontal phases.
