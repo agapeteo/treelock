@@ -381,8 +381,9 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock
     /// guard survives into the callback. Two claims are taken, in a fixed order, so two callers
     /// asking for the same pair in opposite orders cannot deadlock against each other.
     ///
-    /// Unused by penpack today. Fixed anyway: it is the same defect in the same file, and a
-    /// defective twin left beside a fixed one is how the fix gets quietly undone later.
+    /// Fixed together with its twin rather than when a caller first needs it: it is the same defect
+    /// in the same file, and a defective twin left beside a fixed one is how the fix gets quietly
+    /// undone later.
     pub async fn with_locked_recursive_and_nonrecursive_async(
         &self,
         key: SearchKey<T>,
