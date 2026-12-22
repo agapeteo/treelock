@@ -50,21 +50,6 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> Drop for 
     }
 }
 
-/**
-* SAFETY:
-* safe to share across thread as btree map changes are protected by RwLock.
-* Cell<Instant> is protected by Mutex
-*/
-unsafe impl<T> Send for RangeLock<T> where
-    T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + 'static
-{
-}
-
-unsafe impl<T> Sync for RangeLock<T> where
-    T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + 'static
-{
-}
-
 #[allow(unused)]
 impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> RangeLock<T> {
     pub fn new() -> Self {
@@ -441,7 +426,9 @@ impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug> Default f
 }
 
 #[allow(unused)]
-impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug + 'static> RangeLock<T> {
+impl<T: Ord + PartialOrd + Eq + PartialEq + Clone + HasMax<T> + Debug + Send + Sync + 'static>
+    RangeLock<T>
+{
     pub fn start_delete_expired_keys_async(
         this: Arc<RangeLock<T>>,
         expire_duration: Duration,
