@@ -163,8 +163,9 @@ constitution 1.0.0. Re-evaluated on 2026-12-22 against constitution 1.1.0 for th
   does not remove `Sync`; the second production edit waits for separate RED evidence.
   Characterizations follow only after both cycles are green. This item describes how the work is
   organized and how the revision replays it. That no RED result of the implementation of 2026-08-18
-  was recorded is the first part of the open point under
-  [Complexity Tracking](#complexity-tracking), which T044 puts to the owner.
+  was recorded is the first part of the point under
+  [Complexity Tracking](#complexity-tracking), which T044 put to the owner and on which the owner
+  has ruled.
 - [x] Concurrency coverage includes the relevant sync/async cases. The feature changes no locking
   algorithm, so the identical/ancestor/descendant/disjoint matrix is not re-examined (see Out of
   Scope in the contract). All five lock forms (exact, recursive, and two-key synchronous; recursive
@@ -179,8 +180,8 @@ constitution 1.0.0. Re-evaluated on 2026-12-22 against constitution 1.1.0 for th
   records it and does not justify it (Recorded Baseline). The constitution asks that `unsafe`
   blocks have a concrete justification in `plan.md`, and for those blocks that is not met here;
   they are recorded under its rule for quality failures that predate a feature. That is this
-  plan's own reading of the two rules. No approval of it is recorded, and it is not part of the
-  point that T044 puts to the owner.
+  plan's own reading of the two rules. No approval of it is recorded: it was not part of the
+  point that T044 put to the owner, and the ruling does not cover it.
 
 ## TDD Execution Design
 
@@ -279,8 +280,9 @@ These follow from the two edits and from the compiler. None has a RED/GREEN cycl
 first two restrict callers and are forced by the compiler. The last two let programs compile that
 did not compile before, so they are caller-visible changes, stated as FR-012 and FR-013. Before the
 fix such a program does not compile, and the constitution accepts a compile failure as RED only for
-a new public API. T043 therefore records that state as an observation, not as a RED; it is part of
-the open point under [Complexity Tracking](#complexity-tracking).
+a new public API. T043 therefore records that state as an observation, not as a RED; it is the
+second part of the point under [Complexity Tracking](#complexity-tracking), on which the owner has
+ruled.
 
 - **The background helper requires `T: Send + Sync`** (FR-011). Without the bound the crate does not
   build once a manual implementation is gone, because the helper moves an `Arc<RangeLock<T>>` into a
@@ -435,6 +437,20 @@ as different from `HEAD`. They were reworded. The sentence of the Constitution C
 separate branch. Only text was changed, the Execution Record was not, and no task was executed
 again.
 
+**2026-12-22 — the owner's ruling.** T044 put the point of Complexity Tracking to the owner in both
+its parts. The owner accepted the replay and the observation as satisfying Principle II. The
+question and the answer are quoted there, and it is said there that the Execution Record was in the
+repository and was not attached to the question. T044 is ticked. The date is a local date; the times
+of the Execution Record are UTC. The statements that gave the point as open, the ruling as still to
+come, or the feature as not release-ready were reworded: the status line of spec.md, two items of
+the Constitution Check, of which the one on `unsafe` code now also says that the ruling does not
+cover it, the last sentence of the first paragraph of "Consequences of the two production edits",
+the end of Complexity Tracking, and one sentence in the first paragraph of the Execution Record,
+which said that T044 was open. Nothing else in the record was changed. The purpose of Phase 11 and
+the text of T044 in tasks.md still say "the open point", and the checkpoint of Phase 11 and step 4
+under "Revision" in the implementation strategy still speak of the ruling as to come; they say what
+the tasks and their order were and are kept as written. No task was executed again.
+
 ## Project Structure
 
 ### Documentation (this feature)
@@ -500,7 +516,18 @@ has two parts.
    constitution accepts a compile failure as RED only for a new public API. T043 records that pre-fix
    state as an observation.
 
-The owner may accept the replay and that observation as satisfying Principle II for the
-implementation of 2026-08-18, may enter them here as an approved exception, or may decline both.
-This plan does not decide that. T044 puts the question to the owner and records the ruling here,
-whichever it is. Until then the feature is not release-ready.
+The owner could accept the replay and that observation as satisfying Principle II for the
+implementation of 2026-08-18, enter them here as an approved exception, or decline both. This plan
+did not decide that. T044 put the question to the owner, and until the ruling the feature was not
+release-ready.
+
+**Ruling of the owner, 2026-12-22 (a local date; the times of the Execution Record are UTC).** The
+two parts were described to the owner, and then this question was put: "Do you accept both the
+replay of the two cycles and the observation that the borrowed-key programs did not compile before
+the fix as satisfying Principle II for the change of 2026-08-18, so that I tick T044, fast-forward
+main to the branch, and push main to origin?" The owner answered: "yes, I accept both, tick T044 and
+push". The replay of T019–T022 and the observation of T043 are therefore accepted as satisfying
+Principle II for the implementation of 2026-08-18. No exception is entered, and the first sentence
+of this section stands. T044 asks for the Execution Record as evidence. The record was not quoted in
+or attached to the message that described the two parts and put the question; it was in tasks.md of
+the repository for the owner to read. The ruling covers this point and nothing else in this plan.

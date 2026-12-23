@@ -6,9 +6,9 @@ is installed)
 
 **Created**: 2026-08-12
 
-**Status**: Implemented. Not release-ready until the owner's ruling on the open point is recorded
-([plan.md](plan.md), Complexity Tracking; T044 in [tasks.md](tasks.md)). Revised 2026-12-22; see
-Revision History in [plan.md](plan.md).
+**Status**: Implemented. The owner has ruled on the point that was open ([plan.md](plan.md),
+Complexity Tracking; T044 in [tasks.md](tasks.md)). Revised 2026-12-22; see Revision History in
+[plan.md](plan.md).
 
 **Input**: User description: "fix P0 Unsound Send/Sync implementations permit undefined behavior"
 
