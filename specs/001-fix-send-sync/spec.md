@@ -1,13 +1,14 @@
 # Feature Specification: Restore Sound Thread-Safety Guarantees
 
-**Feature Branch**: `main` (Spec Kit feature identifier: `001-fix-send-sync`; no feature branch was
-created because no branch hook is installed)
+**Feature Branch**: `main` while the work was done; it was committed on a separate branch (Spec Kit
+feature identifier: `001-fix-send-sync`; Spec Kit created no feature branch because no branch hook
+is installed)
 
 **Created**: 2026-08-12
 
-**Status**: Implemented, not yet committed. Not release-ready until the owner's ruling on the open
-point is recorded ([plan.md](plan.md), Complexity Tracking; T044 in [tasks.md](tasks.md)). Revised
-2026-12-22; see Revision History in [plan.md](plan.md).
+**Status**: Implemented. Not release-ready until the owner's ruling on the open point is recorded
+([plan.md](plan.md), Complexity Tracking; T044 in [tasks.md](tasks.md)). Revised 2026-12-22; see
+Revision History in [plan.md](plan.md).
 
 **Input**: User description: "fix P0 Unsound Send/Sync implementations permit undefined behavior"
 

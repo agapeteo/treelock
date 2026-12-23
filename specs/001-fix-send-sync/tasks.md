@@ -163,11 +163,12 @@ Conventions for T017–T045:
   after the review of the second execution, and keeps the number it was given then, so that
   T035–T044 keep the numbers under which the other documents cite them: it runs after T034 and
   before T035.
-- **Where the tasks run.** T017–T022 run in the *replay export*: commit `cd14b15`, the current `HEAD`
-  on which the production change sits uncommitted, exported to an empty scratch directory outside
-  the working tree, so that each RED meets the code it guards. File paths in those tasks are relative
-  to the export's root, except paths under `specs/`, which always refer to the working tree.
-  T023–T042 and T045 run in the working tree. T043 uses two more scratch copies, described there.
+- **Where the tasks run.** T017–T022 run in the *replay export*: commit `cd14b15`, which was `HEAD`
+  when these tasks ran and on which the production change then sat uncommitted, exported to an
+  empty scratch directory outside the working tree, so that each RED meets the code it guards.
+  File paths in those tasks are relative to the export's root, except paths under `specs/`, which
+  always refer to the working tree. T023–T042 and T045 run in the working tree. T043 uses two more
+  scratch copies, described there.
 - **Dependencies.** `Cargo.lock` is not tracked, so an export has none. Each scratch copy receives a
   copy of the working tree's `Cargo.lock`, and every cargo command of the revision is run with
   `--offline`, so that all of them build against the same dependency versions without contacting a
@@ -435,7 +436,7 @@ release review.
 - Mark each task complete only after its command produces the specified result.
 - Eleven unit tests order their steps with sleeps and fail intermittently under CPU load; plan.md, Recorded Baseline, lists them, names a twelfth that is load-sensitive for another reason, and gives the repeat rule that `cargo test --all-targets` runs under.
 - T044 is completed by the owner's ruling. No other task may tick it.
-- The working tree's `.gitignore` change (plan.md, Recorded Baseline) belongs to no task of this feature.
+- The `.gitignore` change (plan.md, Recorded Baseline) belongs to no task of this feature.
 
 ## Execution Record (revision, 2026-12-22)
 

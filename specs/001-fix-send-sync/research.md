@@ -274,9 +274,9 @@ key type that is `Send + Sync + 'static`, and exercised by the unit test `tests:
 ## Decision 9: Replay both cycles for the revision
 
 **Decision**: Re-run both RED/GREEN cycles with the replacement tests on an export of commit
-`cd14b15`, the current `HEAD`, on which the production change sits uncommitted. Record each command
-and its observed result in tasks.md, and require the replay to end in a `src/lib.rs` byte-identical
-to the implemented one.
+`cd14b15`, which was `HEAD` when the replay ran and on which the production change then sat
+uncommitted. Record each command and its observed result in tasks.md, and require the replay to
+end in a `src/lib.rs` byte-identical to the implemented one.
 
 **Rationale**: The RED results of the first implementation were not recorded, and the tests that
 would have produced them are withdrawn. A replay shows that each replacement test fails for the

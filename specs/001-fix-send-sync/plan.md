@@ -1,6 +1,6 @@
 # Implementation Plan: Restore Sound Thread-Safety Guarantees
 
-**Branch**: `main` (Spec Kit feature identifier: `001-fix-send-sync`; no feature branch was created because no branch hook is installed) | **Date**: 2026-08-12 | **Revised**: 2026-12-22 | **Spec**: [spec.md](spec.md)
+**Branch**: `main` while the work was done; it was committed on a separate branch (Spec Kit feature identifier: `001-fix-send-sync`; Spec Kit created no feature branch because no branch hook is installed) | **Date**: 2026-08-12 | **Revised**: 2026-12-22 | **Spec**: [spec.md](spec.md)
 
 **Input**: Feature specification from `/specs/001-fix-send-sync/spec.md`
 
@@ -133,9 +133,9 @@ state thread-safe, or to add the missing bound in generic code.
   correctness properties. The gap predates this feature and is left to a feature of its own
   (Revision History, item 10).
 - `Cargo.lock` is ignored by `.gitignore`; it is not a deliverable of this feature.
-- `.gitignore` itself differs from `HEAD` in the working tree: ten ignore patterns were added on
-  2026-08-18, all of them among those `.specify/commands/speckit.implement.md` lists for Rust
-  projects and for every project. That change is not a deliverable of this feature either.
+- `.gitignore` itself was changed on 2026-08-18: ten ignore patterns were added, all of them among
+  those `.specify/commands/speckit.implement.md` lists for Rust projects and for every project.
+  That change is not a deliverable of this feature either.
 
 ## Constitution Check
 
@@ -149,9 +149,10 @@ constitution 1.0.0. Re-evaluated on 2026-12-22 against constitution 1.1.0 for th
       consumer's call sequence. No locking scope, ordering or timing encodes a consumer's workflow.
       Consumer names appear only as marked provenance, and tests use consumer-shaped keys only as
       opaque paths. Motivating consumer: none; this is a library-internal soundness correction.
-      Lands on `main` before any consumer pins it. The feature adds no public identifier and no
-      consumer name: its tests use `String`, `&str`, and `char` keys and purpose-built key types
-      named after their capabilities.
+      It is to land on `main` before any consumer pins it; on 2026-12-22 it was committed on a
+      separate branch (Revision History). The feature adds no public identifier and no consumer
+      name: its tests use `String`, `&str`, and `char` keys and purpose-built key types named
+      after their capabilities.
 - [x] Every production behavior is observable through a public interface. The integration tests
   under `tests/` use only the published `RangeLock`, `SearchKey`, and `HasMax` API.
 - [x] The first tracer bullet names one test and its expected RED failure:
@@ -345,11 +346,12 @@ implementation alone did not compile; the earlier plan text did not mention the 
    item 10 by a search of the files named `*.rs` of the repository), a search of the public
    statements, a search of the source comments, and a reading of the helper's bound.
 5. *Both cycles replayed.* No RED result of 2026-08-18 was recorded. The revision replays both cycles
-   with the replacement tests on an export of commit `cd14b15`, the current `HEAD`, on which the
-   production change sits uncommitted, and requires the replay to end in a `src/lib.rs`
-   byte-identical to the implemented one. The `src/lib.rs` of `cd14b15` differs from that of
-   `a29bf62`, the last commit before 2026-08-18, only in one rustdoc sentence, changed by `84c7116`.
-   Commands and observed results are in the Execution Record of [tasks.md](tasks.md).
+   with the replacement tests on an export of commit `cd14b15`, which was `HEAD` when the replay
+   ran and on which the production change then sat uncommitted, and requires the replay to end in
+   a `src/lib.rs` byte-identical to the implemented one. The `src/lib.rs` of `cd14b15` differs
+   from that of `a29bf62`, the last commit before 2026-08-18, only in one rustdoc sentence,
+   changed by `84c7116`. Commands and observed results are in the Execution Record of
+   [tasks.md](tasks.md).
 6. *Rejections observed.* The suite no longer compiles a program that must be rejected. T043 compiles
    five such consumer programs against an unmodified export of `cd14b15` and against a scratch copy
    of the corrected source, compiles the borrowed-key test target against that export, and records
@@ -422,6 +424,16 @@ implementation alone did not compile; the earlier plan text did not mention the 
     reviewers' changes, and three ways past the searches in its Review Contract. "Consequences
     of the two production edits" names a helper that is written differently. The Execution
     Record lists five more accepted changes whose kinds the contract does not name.
+
+**2026-12-22 — after the commits.** The Spec Kit scaffolding with the agent instructions, the
+`.gitignore` change of the Recorded Baseline, and the feature were committed in three commits on a
+separate branch, after the review of item 11. This plan, spec.md, research.md, and tasks.md outside
+its Execution Record had statements that gave the state before that as the present one: `main` as
+the feature's branch, `cd14b15` as the current `HEAD`, the feature as uncommitted, and `.gitignore`
+as different from `HEAD`. They were reworded. The sentence of the Constitution Check on landing on
+`main` now gives the landing as still to come and says that the feature was committed on a
+separate branch. Only text was changed, the Execution Record was not, and no task was executed
+again.
 
 ## Project Structure
 
